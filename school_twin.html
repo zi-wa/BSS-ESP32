@@ -241,21 +241,16 @@ const Pure = (() => {
     return px;
   }
   // HC-SR04 reports ~2.3 cm when no echo returns, so anything at or under 3 cm is not a target.
-  // Logical grid cell -> physical LED index, same wiring model as the board's neopixel/config
-  // (origin 0-3 = top-left, top-right, bottom-left, bottom-right; direction 0 = rows, 1 = columns).
-  function ledIndex(row, col, cfg) {
-    const r = cfg.origin >= 2 ? cfg.rows - 1 - row : row, c = cfg.origin % 2 ? cfg.cols - 1 - col : col;
-    if (!cfg.direction) return r * cfg.cols + (cfg.serpentine && r % 2 ? cfg.cols - 1 - c : c);
-    return c * cfg.rows + (cfg.serpentine && c % 2 ? cfg.rows - 1 - r : r);
-  }
   // The board drops MQTT packets over about 1 KB, so a frame goes out as cells messages of 16 LEDs,
   // and only the cells that differ from the last frame the board has.
-  function frameCells(frame, prev, cfg, size = 16) {
+  // Cells go out in plain row-major order (row * 8 + col): mapping them through the board's serpentine
+  // setting twisted every other row on the real matrix.
+  function frameCells(frame, prev, size = 16) {
     const cells = [];
     frame.forEach((px, i) => {
       const old = prev && prev[i];
       if (old && old.r === px.r && old.g === px.g && old.b === px.b) return;
-      cells.push({ idx: ledIndex(Math.floor(i / cfg.cols), i % cfg.cols, cfg), r: px.r, g: px.g, b: px.b });
+      cells.push({ idx: i, r: px.r, g: px.g, b: px.b });
     });
     const out = [];
     for (let i = 0; i < cells.length; i += size) out.push(cells.slice(i, i + size));
@@ -299,7 +294,7 @@ const Pure = (() => {
     return null;
   }
   return { Allergens, ymd, parseYmd, addDays, daysBetween, parseDishes, nutrients, nextMealSlot, collectRange, nextExam,
-    hysteresis, approachEvent, solarElevation, parseBell, nowState, nextScanAngle, servoTravelMs, seaGrid, ledIndex, frameCells, isValidCm, median,
+    hysteresis, approachEvent, solarElevation, parseBell, nowState, nextScanAngle, servoTravelMs, seaGrid, frameCells, isValidCm, median,
     dwellResult, isValidWaterC, waterReading, waterState, addWaterPoint, seaAt };
 })();
 </script>
@@ -637,7 +632,7 @@ function onMessage(topic, d) {
       if (Mem.oled && d && typeof d === "object" && d.line1 !== Mem.oled.line1) { Mem.oledText = ""; Mem.lastOled = 0; }
       break;
     case "sensor/neopixel/config":
-      if (d && typeof d === "object" && d.rows > 0 && d.cols > 0) { Sea.pixCfg = { rows: d.rows, cols: d.cols, origin: d.origin | 0, direction: d.direction | 0, serpentine: d.serpentine ? 1 : 0 }; Sea.sent = null; }
+      if (d && typeof d === "object" && d.rows > 0 && d.cols > 0) { Sea.pixCfg = { rows: d.rows, cols: d.cols }; Sea.sent = null; }
       break;
     case "sensor/neopixel/fill": case "sensor/neopixel/clear": case "sensor/neopixel/grid": case "sensor/neopixel/cell": case "sensor/neopixel":
       Sea.sent = null;
@@ -677,7 +672,7 @@ const SeaUrls = {
 };
 const SeaTtl = 15 * 60000;
 const Sea = { m: null, w: null, hourly: null, at: 0, err: "", storm: false, frame: null, sent: null, sentAt: 0,
-  pixCfg: { rows: 8, cols: 8, origin: 0, direction: 0, serpentine: 1 } };
+  pixCfg: { rows: 8, cols: 8 } };
 const dirName = (d) => (typeof d === "number" ? ["북", "북동", "동", "남동", "남", "남서", "서", "북서"][Math.round(((d % 360) + 360) % 360 / 45) % 8] : "-");
 const WxCodes = { 0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림", 45: "안개", 48: "착빙 안개", 51: "약한 이슬비", 53: "이슬비", 55: "강한 이슬비",
   61: "약한 비", 63: "비", 65: "강한 비", 71: "약한 눈", 73: "눈", 75: "강한 눈", 80: "소나기", 81: "소나기", 82: "강한 소나기", 95: "뇌우" };
@@ -781,7 +776,7 @@ function seaTick(now, active) {
   const m = Sea.m || {};
   Sea.frame = Sea.m ? Pure.seaGrid(now, m.wave_height, m.wave_period, seaTemp(now).c) : null;
   if (!active || !Sea.frame || !Cfg.liveOn || now - Sea.sentAt < 1000 || Sea.frame.length !== Sea.pixCfg.rows * Sea.pixCfg.cols) return;
-  const chunks = Pure.frameCells(Sea.frame, Sea.sent, Sea.pixCfg);
+  const chunks = Pure.frameCells(Sea.frame, Sea.sent);
   if (!chunks.length) return;
   if (chunks.every((cells) => publish("esp32/control/neopixel/cells", { cells }))) { Sea.sent = Sea.frame; Sea.sentAt = now; }
 }
