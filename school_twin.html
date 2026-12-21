@@ -241,6 +241,26 @@ const Pure = (() => {
     return px;
   }
   // HC-SR04 reports ~2.3 cm when no echo returns, so anything at or under 3 cm is not a target.
+  // Logical grid cell -> physical LED index, same wiring model as the board's neopixel/config
+  // (origin 0-3 = top-left, top-right, bottom-left, bottom-right; direction 0 = rows, 1 = columns).
+  function ledIndex(row, col, cfg) {
+    const r = cfg.origin >= 2 ? cfg.rows - 1 - row : row, c = cfg.origin % 2 ? cfg.cols - 1 - col : col;
+    if (!cfg.direction) return r * cfg.cols + (cfg.serpentine && r % 2 ? cfg.cols - 1 - c : c);
+    return c * cfg.rows + (cfg.serpentine && c % 2 ? cfg.rows - 1 - r : r);
+  }
+  // The board drops MQTT packets over about 1 KB, so a frame goes out as cells messages of 16 LEDs,
+  // and only the cells that differ from the last frame the board has.
+  function frameCells(frame, prev, cfg, size = 16) {
+    const cells = [];
+    frame.forEach((px, i) => {
+      const old = prev && prev[i];
+      if (old && old.r === px.r && old.g === px.g && old.b === px.b) return;
+      cells.push({ idx: ledIndex(Math.floor(i / cfg.cols), i % cfg.cols, cfg), r: px.r, g: px.g, b: px.b });
+    });
+    const out = [];
+    for (let i = 0; i < cells.length; i += size) out.push(cells.slice(i, i + size));
+    return out;
+  }
   const isValidCm = (cm) => typeof cm === "number" && Number.isFinite(cm) && cm > 3 && cm <= 400;
   function median(values) {
     const s = [...values].sort((a, b) => a - b), m = s.length >> 1;
@@ -279,7 +299,7 @@ const Pure = (() => {
     return null;
   }
   return { Allergens, ymd, parseYmd, addDays, daysBetween, parseDishes, nutrients, nextMealSlot, collectRange, nextExam,
-    hysteresis, approachEvent, solarElevation, parseBell, nowState, nextScanAngle, servoTravelMs, seaGrid, isValidCm, median,
+    hysteresis, approachEvent, solarElevation, parseBell, nowState, nextScanAngle, servoTravelMs, seaGrid, ledIndex, frameCells, isValidCm, median,
     dwellResult, isValidWaterC, waterReading, waterState, addWaterPoint, seaAt };
 })();
 </script>
@@ -611,7 +631,20 @@ function onMessage(topic, d) {
     case "sensor/motor": echo("motor", st(d)); break;
     case "sensor/buzzer": echo("buzzer", st(d)); break;
     case "sensor/servo": echo("servo", num(d, "angle")); onServoEchoAngle(num(d, "angle")); break;
-    case "sensor/oled": echo("oled", d); break;
+    case "sensor/oled":
+      echo("oled", d);
+      // This page has priority on the signboard: a foreign text is replaced right away.
+      if (Mem.oled && d && typeof d === "object" && d.line1 !== Mem.oled.line1) { Mem.oledText = ""; Mem.lastOled = 0; }
+      break;
+    case "sensor/neopixel/config":
+      if (d && typeof d === "object" && d.rows > 0 && d.cols > 0) { Sea.pixCfg = { rows: d.rows, cols: d.cols, origin: d.origin | 0, direction: d.direction | 0, serpentine: d.serpentine ? 1 : 0 }; Sea.sent = null; }
+      break;
+    case "sensor/neopixel/fill": case "sensor/neopixel/clear": case "sensor/neopixel/grid": case "sensor/neopixel/cell": case "sensor/neopixel":
+      Sea.sent = null;
+      break;
+    case "sensor/neopixel/cells":
+      if (Date.now() - Sea.sentAt > 1500) Sea.sent = null;
+      break;
   }
 }
 function echo(k, v) {
@@ -643,7 +676,8 @@ const SeaUrls = {
   w: "https://api.open-meteo.com/v1/forecast?" + SeaPoint + "&current=wind_speed_10m,wind_direction_10m,pressure_msl,visibility,weather_code&timezone=Asia%2FSeoul&wind_speed_unit=ms",
 };
 const SeaTtl = 15 * 60000;
-const Sea = { m: null, w: null, hourly: null, at: 0, err: "", storm: false, frame: null, sentKey: "", sentAt: 0, briSent: false };
+const Sea = { m: null, w: null, hourly: null, at: 0, err: "", storm: false, frame: null, sent: null, sentAt: 0,
+  pixCfg: { rows: 8, cols: 8, origin: 0, direction: 0, serpentine: 1 } };
 const dirName = (d) => (typeof d === "number" ? ["북", "북동", "동", "남동", "남", "남서", "서", "북서"][Math.round(((d % 360) + 360) % 360 / 45) % 8] : "-");
 const WxCodes = { 0: "맑음", 1: "대체로 맑음", 2: "구름 조금", 3: "흐림", 45: "안개", 48: "착빙 안개", 51: "약한 이슬비", 53: "이슬비", 55: "강한 이슬비",
   61: "약한 비", 63: "비", 65: "강한 비", 71: "약한 눈", 73: "눈", 75: "강한 눈", 80: "소나기", 81: "소나기", 82: "강한 소나기", 95: "뇌우" };
@@ -746,11 +780,10 @@ function seaTick(now, active) {
   Sea.storm = storm;
   const m = Sea.m || {};
   Sea.frame = Sea.m ? Pure.seaGrid(now, m.wave_height, m.wave_period, seaTemp(now).c) : null;
-  const key = Sea.frame ? JSON.stringify(Sea.frame) : "";
-  if (active && Sea.frame && key !== Sea.sentKey && now - Sea.sentAt >= 2000 && Cfg.liveOn) {
-    if (!Sea.briSent) Sea.briSent = publish("esp32/control/neopixel/brightness", { value: 24 });
-    if (publish("esp32/control/neopixel/grid", { pixels: Sea.frame })) { Sea.sentKey = key; Sea.sentAt = now; }
-  }
+  if (!active || !Sea.frame || !Cfg.liveOn || now - Sea.sentAt < 1000 || Sea.frame.length !== Sea.pixCfg.rows * Sea.pixCfg.cols) return;
+  const chunks = Pure.frameCells(Sea.frame, Sea.sent, Sea.pixCfg);
+  if (!chunks.length) return;
+  if (chunks.every((cells) => publish("esp32/control/neopixel/cells", { cells }))) { Sea.sent = Sea.frame; Sea.sentAt = now; }
 }
 
 const Radar = { blips: [], dir: 1, angle: 90, timer: null, running: false, mode: "day", win: null, wait: null, raw: [], last: null, shown: 90 };
@@ -906,7 +939,7 @@ function stopAll() {
   ["motor", "buzzer"].forEach((k) => command(k, "esp32/control/" + k, "OFF"));
   publish("esp32/control/neopixel/clear", "");
   Cfg.liveOn = was;
-  Sea.sentKey = "";
+  Sea.sent = null;
   say("모든 장치를 멈췄다. 자동 운전도 쉰다.");
 }
 function offOnLeave() {
@@ -1252,7 +1285,7 @@ function init() {
   $("panel").addEventListener("change", (e) => {
     const r = e.target.dataset.r; if (!r) return;
     Cfg.rules[r] = e.target.checked; saveCfg();
-    if (r === "seapix" && !e.target.checked) { publish("esp32/control/neopixel/clear", ""); Sea.sentKey = ""; }
+    if (r === "seapix" && !e.target.checked) { publish("esp32/control/neopixel/clear", ""); Sea.sent = null; }
   });
   $("scene").onclick = (e) => {
     const rc = e.target.getBoundingClientRect(), id = TwinScene.hitTest((e.clientX - rc.left) / rc.width * TwinScene.W, (e.clientY - rc.top) / rc.height * TwinScene.H);
