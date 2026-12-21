@@ -571,15 +571,13 @@ async function refreshNeis() {
 const Sense = { cds: [], lastCds: 0, dist: null, ds: null, dsAt: null, status: "연결 안 됨" };
 const Echo = { motor: null, servo: null, buzzer: null, oled: null };
 const Cmd = { motor: null, servo: null, buzzer: null, oled: null };
-const Mem = { night: false, level: 1, period: "", lastOled: 0, oledText: "", oled: null, foreignServo: 0, lastNear: 0,
+const Mem = { night: false, level: 1, period: "", lastOled: 0, oledText: "", oled: null, lastNear: 0,
   arrivals: Store.get("arrivals:" + Pure.ymd(new Date()), 0) };
 let Client = null, PublishCount = 0;
-const OurServo = [];
 function publish(topic, payload) {
   if (!Cfg.liveOn || !Client || !Client.connected) return false;
   if (/^esp32\/control\/(motion|request)/.test(topic)) return false;
   const body = typeof payload === "string" ? payload : JSON.stringify(payload);
-  if (topic === "esp32/control/servo") OurServo.push({ body, t: Date.now() });
   Client.publish(topic, body);
   PublishCount++;
   return true;
@@ -595,22 +593,17 @@ function connectMqtt() {
   Client.on("close", () => { Sense.status = "연결 끊김"; });
   Client.on("error", () => { Sense.status = "연결 오류"; });
   Client.on("message", (topic, buf) => {
-    let d; const txt = buf.toString();
+    const txt = buf.toString(); let d;
     try { d = JSON.parse(txt); } catch (e) { d = txt; }
-    onMessage(topic, d, txt);
+    onMessage(topic, d);
   });
 }
 const num = (d, k) => (d && typeof d === "object" && typeof d[k] === "number" ? d[k] : null);
 const st = (d) => (d && typeof d === "object" ? d.state : typeof d === "string" ? d : null);
-function onMessage(topic, d, txt) {
+function onMessage(topic, d) {
   const t = topic.replace("esp32/", "");
   if (t === "status") { Sense.status = d && d.status === "online" ? "연결됨" : "보드 오프라인"; return; }
-  if (t === "control/servo") {
-    const mine = OurServo.find((o) => o.body === txt && Date.now() - o.t < 5000);
-    if (!mine) Mem.foreignServo = Date.now();
-    onServoCommand(num(d, "angle") != null ? num(d, "angle") : Number(d));
-    return;
-  }
+  if (t === "control/servo") { onServoCommand(num(d, "angle") != null ? num(d, "angle") : Number(d)); return; }
   switch (t) {
     case "sensor/cds": { const p = num(d, "percent"); if (p != null) { Sense.cds.push({ t: Date.now(), p }); Sense.lastCds = Date.now(); } break; }
     case "sensor/ultrasonic": Sense.dist = num(d, "distance"); recordBlip(); break;
@@ -782,7 +775,9 @@ function onApproach(cm, now) {
   say("정문 앞에 누군가 다가온다. " + Math.round(cm) + "cm. 오늘 " + Mem.arrivals + "번째.");
 }
 // Servo movement starts at the command; anything measured until the echo plus settle is smeared.
+// While this page sweeps it owns the servo: commands from other pages are overridden at the next step.
 function onServoCommand(angle) {
+  if (Radar.running) return;
   Radar.win = null;
   if (!Radar.running && typeof angle === "number") Radar.wait = { angle, deadline: Date.now() + Pure.servoTravelMs(angle - Radar.shown) };
 }
@@ -807,7 +802,7 @@ function pollDwell() {
   else sweepStep();
 }
 setInterval(pollDwell, 100);
-const sweepAllowed = () => Cfg.liveOn && Cfg.auto && Cfg.rules.radar && Date.now() - Mem.foreignServo >= 30000;
+const sweepAllowed = () => Cfg.liveOn && Cfg.auto && Cfg.rules.radar;
 function sweepStep() {
   Radar.timer = null;
   if (!sweepAllowed()) { Radar.running = false; Radar.wait = null; return; }
@@ -831,7 +826,7 @@ function stopSweep() {
 function radarStatus() {
   const label = Radar.mode === "night" ? "야간 순찰 (10도, 연속)" : "정문 앞 감시 (15도, 끝에서 3초 쉼)";
   return Radar.running ? label + ", " + Radar.angle + "도" : !Cfg.liveOn ? label + ", 실물 연동 꺼짐 (수신만)" :
-    Date.now() - Mem.foreignServo < 30000 ? "다른 페이지가 서보 사용 중, 대기" : !Cfg.auto || !Cfg.rules.radar ? label + ", 자동 꺼짐" : label + ", 대기";
+    !Cfg.auto || !Cfg.rules.radar ? label + ", 자동 꺼짐" : label + ", 대기";
 }
 
 function minutesNow() { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); }
