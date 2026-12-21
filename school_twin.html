@@ -678,7 +678,9 @@ function seaStorm() {
   return (typeof h === "number" && h >= Cfg.waveWarn) || (typeof wind === "number" && wind >= Cfg.windWarn);
 }
 // The DS18B20 sits in the model sea (a real tank); its reading is the sea's measured water temperature.
-const Water = Object.assign({ points: [], events: [] }, Store.get("water", {}), { kind: "none", level: null, state: null, span: 6, holdUntil: 0, beepAt: 0, compared: false });
+const Water = Object.assign({ points: [], events: [] }, Store.get("water", {}), { kind: "none", level: null, state: null, span: 0, live: [], holdUntil: 0, beepAt: 0, compared: false });
+// The live chart shows every reading of the last 5 minutes; the 6 h / 24 h charts use 1-minute means.
+const LiveMs = 5 * 60000;
 const WaterName = { normal: "정상", warn: "고수온 주의 (냉각 중)", danger: "고수온 위험" };
 const saveWater = () => Store.set("water", { points: Water.points, events: Water.events });
 function onWaterReading(c) {
@@ -686,6 +688,9 @@ function onWaterReading(c) {
   Sense.ds = c; Sense.dsAt = now;
   if (!Pure.isValidWaterC(c)) return;
   Water.lastC = c;
+  Water.live.push({ t: now, c });
+  while (Water.live[0].t < now - LiveMs) Water.live.shift();
+  if (Menu.cur === "sea") renderPanel();
   const n = Water.points.length, lastT = n ? Water.points[n - 1].t : 0;
   Water.points = Pure.addWaterPoint(Water.points, now, c);
   // A new minute bucket means the previous minute is complete, so storage is written once a minute.
@@ -994,7 +999,7 @@ function renderSea(P) {
   if (!$("tempCv")) {
     P.innerHTML = '<div class="seapage"><div><h2>바다 수온 <span class="dim">DS18B20 GPIO 21</span></h2><div class="big num" id="tempBig"></div><div id="tempStats"></div>' +
       '<div class="btns"><button data-c="fanon">팬 켜기</button><button data-c="fanoff">팬 끄기</button><button data-c="beep">경보 시험</button></div></div>' +
-      '<div class="chart"><h2>측정 vs API <span><button data-span="6">6시간</button> <button data-span="24">24시간</button></span>' +
+      '<div class="chart"><h2>측정 vs API <span><button data-span="0">실시간</button> <button data-span="6">6시간</button> <button data-span="24">24시간</button></span>' +
       '<span class="key dim"><i style="background:#ffffff"></i>측정 <i style="background:#5fa8e0;margin-left:8px"></i>API</span></h2><canvas id="tempCv"></canvas></div>' +
       '<div><h2>부산 앞바다 <span class="dim">35.05N 129.10E</span></h2><table id="seaTbl"></table><h2 class="gap">수온 기록</h2><div id="tempEv"></div>' +
       ruleRow("temp", Cfg.tempWarn + "도 이상 -> 냉각팬 ON, " + Cfg.tempOff + "도 미만 -> OFF / " + Cfg.tempDanger + "도 이상 -> 부저 10초마다") +
@@ -1030,11 +1035,14 @@ function drawChart() {
   const cw = cv.clientWidth, ch = cv.clientHeight;
   if (cw < 80 || ch < 60) return;
   if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
-  const c = cv.getContext("2d"), now = Date.now(), span = Water.span * 3600000, from = now - span;
-  const meas = Water.points.filter((p) => p.t >= from - 60000), hr = Sea.hourly, api = [];
-  if (hr && hr.time) hr.time.forEach((s, i) => { const v = hr.sea_surface_temperature[i]; if (typeof v === "number" && s * 1000 > from - 3600000 && s * 1000 <= now) api.push({ t: s * 1000, c: v }); });
-  if (api.length) api.push({ t: now, c: api[api.length - 1].c });
-  const vals = meas.map((p) => p.c).concat(api.map((p) => p.c), [Cfg.tempOff, Cfg.tempDanger]);
+  const live = !Water.span, c = cv.getContext("2d"), now = Date.now(), span = live ? LiveMs : Water.span * 3600000, from = now - span;
+  const meas = live ? Water.live : Water.points.filter((p) => p.t >= from - 60000), hr = Sea.hourly, api = [];
+  const apiNow = apiTemp(now);
+  if (live) { if (apiNow != null) api.push({ t: from, c: apiNow }, { t: now, c: apiNow }); }
+  else if (hr && hr.time) hr.time.forEach((s, i) => { const v = hr.sea_surface_temperature[i]; if (typeof v === "number" && s * 1000 > from - 3600000 && s * 1000 <= now) api.push({ t: s * 1000, c: v }); });
+  if (!live && api.length) api.push({ t: now, c: api[api.length - 1].c });
+  // Live mode zooms on the measured readings so second-to-second changes stay visible.
+  const vals = live && meas.length ? meas.map((p) => p.c) : meas.map((p) => p.c).concat(api.map((p) => p.c), [Cfg.tempOff, Cfg.tempDanger]);
   const lo = Math.floor(Math.min(...vals)) - 1, hi = Math.ceil(Math.max(...vals)) + 1;
   const gx = 30, gy = 4, depth = 4, pw = cw - gx - depth - 4, ph = ch - gy - depth - 18;
   const X = (t) => gx + 2 * Math.round((t - from) / span * pw / 2), Y = (v) => gy + 2 * Math.round((hi - v) / (hi - lo) * ph / 2);
@@ -1049,14 +1057,13 @@ function drawChart() {
     c.fillStyle = "#2e2e2e"; for (let x = gx; x < gx + pw; x += 6) c.fillRect(x, y, 2, 2);
     c.fillStyle = "#9a9a9a"; c.fillText(String(v), gx - 6, y + 1);
   }
-  const hstep = Water.span === 6 ? 1 : 4, mark = new Date(from);
-  mark.setMinutes(0, 0, 0);
-  do mark.setHours(mark.getHours() + 1); while (mark.getHours() % hstep);
+  const tick_ms = live ? 60000 : (Water.span === 6 ? 1 : 4) * 3600000;
   c.textAlign = "center";
-  for (; mark.getTime() <= now; mark.setHours(mark.getHours() + hstep)) {
-    const x = X(mark.getTime());
+  const tz = new Date().getTimezoneOffset() * 60000;
+  for (let t = Math.ceil((from - tz) / tick_ms) * tick_ms + tz; t <= now; t += tick_ms) {
+    const x = X(t), d = new Date(t);
     c.fillStyle = "#2e2e2e"; for (let y = gy; y < gy + ph; y += 6) c.fillRect(x, y, 2, 2);
-    c.fillStyle = "#9a9a9a"; c.fillText(mark.getHours() + "시", x, gy + ph + depth + 9);
+    c.fillStyle = "#9a9a9a"; c.fillText(live ? hhmm(t) : d.getHours() + "시", x, gy + ph + depth + 9);
   }
   c.save(); c.beginPath(); c.rect(gx, gy, pw, ph); c.clip();
   c.textAlign = "right";
@@ -1066,7 +1073,7 @@ function drawChart() {
     c.fillText(name + v, gx + pw - 4, y - 8 < gy + 6 ? y + 10 : y - 8);
   });
   stepLine(c, api, X, Y, 3700000, "#5fa8e0", "#1d3f5a");
-  stepLine(c, meas, X, Y, 180000, "#ffffff", "#555555");
+  stepLine(c, meas, X, Y, live ? 5000 : 180000, "#ffffff", "#555555");
   c.restore();
   if (!meas.length) { c.textAlign = "center"; c.fillStyle = "#9a9a9a"; c.fillText("측정 기록 없음", gx + pw / 2, gy + ph / 2); }
 }
